@@ -68,22 +68,22 @@ jobs:
           XWATCH_REFRESH_AVATARS: ${{ inputs.refresh_avatars && 'true' || 'false' }}
         run: python avatars.py
 
-      - name: Persist state
+      # state.json 已由 xwatch.py 每推一条就实时 commit/push（根治超时取消导致的重复推送）。
+      # 这一步只兜底 avatars/ 改动；即使失败也不影响去重，state 已安全落库。
+      - name: Persist avatars
         if: ${{ !inputs.test && !inputs.test_image && !inputs.dry_run }}
         run: |
-          if [ -z "$(git status --porcelain state.json avatars)" ]; then
-            echo "state.json / avatars 无变化，跳过提交"
+          if [ -z "$(git status --porcelain avatars 2>/dev/null)" ]; then
+            echo "avatars 无变化，跳过提交"
             exit 0
           fi
           git config user.name  "xwatch-bot"
           git config user.email "xwatch-bot@users.noreply.github.com"
-          git add state.json
-          # 头像加不进去也绝不能耽误 state.json 提交，否则下一轮会重复推送
-          if [ -d avatars ]; then git add avatars || true; fi
-          git commit -m "chore(state): xwatch $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git add avatars || exit 0
+          git commit -m "chore(avatars): xwatch $(date -u +'%Y-%m-%dT%H:%M:%SZ')" || exit 0
           for i in 1 2 3; do
-            if git push; then echo "state pushed"; exit 0; fi
+            if git push; then echo "avatars pushed"; exit 0; fi
             git pull --rebase --autostash || true
             sleep 5
           done
-          echo "state push 失败（不影响本轮推送）"
+          echo "avatars push 失败（state 已由脚本独立落库，不影响去重）"

@@ -335,6 +335,64 @@ def publish(session, title, message, click="", attach="", topic=""):
     return False
 
 
+# --------------------------------------------------------- state 即时持久化 --
+
+_GIT_READY = False
+
+
+def _git(*args):
+    """执行 git 命令，输出不刷屏。"""
+    import subprocess
+    return subprocess.run(
+        ["git", *args], cwd=BASE_DIR,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def persist_state(state, reason=""):
+    """把 state 立即写盘并 commit/push 回仓库。
+
+    Actions 每轮都是全新 checkout，本地文件在 job 结束/被取消后就丢了；
+    只有 push 成功才算真正落盘。每推成功一条就调用本函数，
+    这样即便本轮随后被 timeout 取消，已推的 id 也已在仓库 state 里，
+    下一轮不会重复推。push 失败返回 False，调用方必须阻断后续推送。
+    """
+    global _GIT_READY
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, STATE_FILE)
+    log("state 已写盘（" + reason + "）")
+    if DRY_RUN:
+        return True
+    try:
+        if not _GIT_READY:
+            _git("config", "user.name", "xwatch-bot")
+            _git("config", "user.email", "xwatch-bot@users.noreply.github.com")
+            _GIT_READY = True
+        _git("add", "state.json")
+        if _git("diff", "--cached", "--quiet", "state.json").returncode == 0:
+            return True  # 无变化，无需提交
+        c = _git("commit", "-m", ("chore(state): " + reason)[:120])
+        if c.returncode != 0:
+            log("state commit 失败: " + c.stderr[:200])
+            return False
+        for i in range(3):
+            p = _git("push")
+            if p.returncode == 0:
+                log("state 已同步到仓库")
+                return True
+            log("state push 失败(%d/3): %s" % (i + 1, p.stderr[:160]))
+            _git("pull", "--rebase", "--autostash")
+            time.sleep(3)
+        log("state push 三次失败，阻断后续推送以防重复")
+        return False
+    except Exception as e:
+        log("state 持久化异常: " + str(e))
+        return False
+
+
 # -------------------------------------------------------------------- 主流程 --
 
 def main():
@@ -431,15 +489,26 @@ def main():
                 continue
             if publish(session, title, body, click, ready_image(session, status), topic):
                 total_pushed += 1
-                log(f"@{handle}: 已推送 {status.get('id')} → {topic or NTFY_TOPIC}")
+                # 推成功一条就立刻把该 id 落库；本轮若随后被 cancel/超时，
+                # 下轮 checkout 到的 state 已含这条，绝不会重复推。
+                state[key] = str(sid(status))
+                if not persist_state(state, f"@{handle} 已推 {status.get('id')}"):
+                    log(f"@{handle}: state 落库失败，阻断本轮后续推送")
+                    return 2
+                log(f"@{handle}: 已推送 {status.get('id')} → {topic or NTFY_TOPIC}（已落库）")
                 time.sleep(1)
             else:
                 log(f"@{handle}: {status.get('id')} 推送失败，保留状态下轮重试")
                 ok_all = False
                 break
 
-        if ok_all:
+        if ok_all and newest_id > int(state.get(key, 0) or 0):
+            # 本账号全部成功：把被 MAX_PER_USER 截断、没推的也标记为已读，
+            # 保持原有「只推最新 N 条」语义，并再落库一次。
             state[key] = str(newest_id)
+            if not persist_state(state, f"@{handle} 推进至 {newest_id}"):
+                log(f"@{handle}: state 落库失败，阻断本轮后续推送")
+                return 2
             changed = True
 
     # 每轮都写一次：即使没有新推文，也把「最后一轮跑完的时间」记下来，
@@ -448,9 +517,9 @@ def main():
         state["_last_run"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         state["_last_pushed"] = total_pushed
         state["_last_count"] = len(accounts)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, sort_keys=True, ensure_ascii=False)
-            f.write("\n")
+        if not persist_state(state, f"本轮结束 推送{total_pushed}条"):
+            log("收尾 state 落库失败")
+            return 2
         log("state.json 已更新" + ("（有新推文）" if changed else "（仅运行时间）"))
 
     log(f"本轮结束，推送 {total_pushed} 条")
