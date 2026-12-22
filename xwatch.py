@@ -378,14 +378,22 @@ def persist_state(state, reason=""):
         if c.returncode != 0:
             log("state commit 失败: " + c.stderr[:200])
             return False
+        # 显式推到 origin 的 main 分支：即便 checkout 处于 detached HEAD
+        # （git pull --rebase 会把 HEAD 变成 detached），也能正常推送。
         for i in range(3):
-            p = _git("push")
+            p = _git("push", "origin", "HEAD:main")
             if p.returncode == 0:
                 log("state 已同步到仓库")
                 return True
             log("state push 失败(%d/3): %s" % (i + 1, p.stderr[:160]))
-            _git("pull", "--rebase", "--autostash")
-            time.sleep(3)
+            # 远端有新提交导致 non-fast-forward：fetch 后把本地 commit rebase 上去。
+            # rebase 失败必须 abort，否则 HEAD 停在 detached 且工作区半更新。
+            _git("fetch", "origin", "main")
+            rb = _git("rebase", "origin/main")
+            if rb.returncode != 0:
+                log("state rebase 失败，abort 后重试: " + rb.stderr[:160])
+                _git("rebase", "--abort")
+            time.sleep(2)
         log("state push 三次失败，阻断后续推送以防重复")
         return False
     except Exception as e:
@@ -518,9 +526,12 @@ def main():
         state["_last_pushed"] = total_pushed
         state["_last_count"] = len(accounts)
         if not persist_state(state, f"本轮结束 推送{total_pushed}条"):
-            log("收尾 state 落库失败")
-            return 2
-        log("state.json 已更新" + ("（有新推文）" if changed else "（仅运行时间）"))
+            # 收尾只写 _last_run 等元数据（网页显示用），不是去重依据；
+            # 去重靠的是每推一条时的落库。这里失败不影响正确性，只告警，
+            # 不return 2，避免把整轮 job 误判为 failure。
+            log("收尾元数据落库失败（不影响去重，本轮仍算成功）")
+        else:
+            log("state.json 已更新" + ("（有新推文）" if changed else "（仅运行时间）"))
 
     log(f"本轮结束，推送 {total_pushed} 条")
     return 0
